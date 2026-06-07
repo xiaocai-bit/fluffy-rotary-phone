@@ -1,0 +1,334 @@
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple, Union
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+
+TensorOrDict = Union[Tensor, Dict[str, Tensor]]
+
+
+@dataclass
+class TrendAnomalyLossWeights:
+    """Weights for optional decomposition regularization losses."""
+
+    smooth: float = 0.05
+    sparse: float = 1e-3
+    reconstruct: float = 0.1
+    orthogonal: float = 0.01
+    gate: float = 0.01
+
+
+class ResidualMLP(nn.Module):
+    """Small residual MLP block used by the standalone model."""
+
+    def __init__(self, dim: int, dropout: float = 0.1):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.net = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.net(self.norm(x))
+
+
+class CycleFeatureEncoder(nn.Module):
+    """Fast encoder for one cycle's tabular/handcrafted battery features.
+
+    The encoder uses a compact MLP and residual blocks only.  It has no LLM,
+    tokenizer, PEFT, or external framework dependency.
+    """
+
+    def __init__(
+            self,
+            input_dim: int,
+            hidden_dim: int = 128,
+            depth: int = 2,
+            dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.input_proj = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.blocks = nn.Sequential(
+            *[ResidualMLP(hidden_dim, dropout=dropout) for _ in range(depth)]
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.blocks(self.input_proj(x))
+
+
+class TrendAnomalySOHModel(nn.Module):
+    """Standalone SOH model with feature-space trend/anomaly decomposition.
+
+    The model follows the assumption:
+
+    ``SOH_t = Trend_t + Fluctuation_t``
+
+    and implements the decomposition:
+
+    ``h_t ~= z_trend_t + z_anom_t``
+
+    Design:
+        1. A small cycle encoder maps each cycle feature vector to ``h``.
+        2. Two projection heads split ``h`` into trend and anomaly subspaces.
+        3. The trend branch reads historical trend states with a lightweight GRU.
+        4. The anomaly branch predicts a current-cycle residual correction.
+        5. A learned gate controls residual strength:
+
+           ``y_hat = y_trend + (1 - w) * delta_anom``
+
+    The forward method returns either ``y_hat`` or a dictionary of interpretable
+    components that can be used in any external training loop.
+    """
+
+    def __init__(
+            self,
+            input_dim: int,
+            hidden_dim: int = 128,
+            encoder_depth: int = 2,
+            trend_layers: int = 1,
+            dropout: float = 0.1,
+            gate_gamma: float = 1.0,
+    ):
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.gate_gamma = gate_gamma
+
+        self.encoder = CycleFeatureEncoder(
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+            depth=encoder_depth,
+            dropout=dropout,
+        )
+
+        self.trend_projector = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.anomaly_projector = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        self.trend_encoder = nn.GRU(
+            input_size=hidden_dim,
+            hidden_size=hidden_dim,
+            num_layers=trend_layers,
+            dropout=dropout if trend_layers > 1 else 0.0,
+            batch_first=True,
+        )
+        self.anomaly_encoder = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+
+        self.trend_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+        self.anomaly_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+        self.gate = nn.Sequential(
+            nn.LayerNorm(hidden_dim * 2 + 1),
+            nn.Linear(hidden_dim * 2 + 1, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid(),
+        )
+
+    def encode_cycles(self, x: Tensor) -> Tensor:
+        """Encode current or historical cycle features.
+
+        Args:
+            x: ``[B, D]`` or ``[B, K, D]`` feature tensor.
+
+        Returns:
+            ``[B, H]`` for 2D input or ``[B, K, H]`` for 3D input.
+        """
+        if x.dim() == 2:
+            return self.encoder(x)
+        if x.dim() != 3:
+            raise ValueError("x must have shape [B, D] or [B, K, D].")
+
+        batch, steps, dim = x.shape
+        if dim != self.input_dim:
+            raise ValueError(f"expected input_dim={self.input_dim}, got {dim}.")
+        encoded = self.encoder(x.reshape(batch * steps, dim))
+        return encoded.reshape(batch, steps, self.hidden_dim)
+
+    def decompose(self, h: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """Split encoded features into trend and anomaly representations."""
+        z_trend = self.trend_projector(h)
+        z_anom = self.anomaly_projector(h)
+        z_recon = z_trend + z_anom
+        return z_trend, z_anom, z_recon
+
+    def forward(
+            self,
+            current_x: Tensor,
+            history_x: Optional[Tensor] = None,
+            return_components: bool = False,
+    ) -> TensorOrDict:
+        """Predict SOH for the current cycle.
+
+        Args:
+            current_x: Current-cycle features with shape ``[B, input_dim]``.
+            history_x: Optional recent-cycle features with shape
+                ``[B, K, input_dim]``.  Include the current cycle as the final
+                history item when possible.
+            return_components: If true, return a dictionary with prediction,
+                gate, latent components, and sequences for regularization.
+        """
+        h_current = self.encode_cycles(current_x)
+        z_trend_current, z_anom_current, z_recon_current = self.decompose(h_current)
+
+        if history_x is None:
+            h_seq = h_current.unsqueeze(1)
+            z_trend_seq = z_trend_current.unsqueeze(1)
+            z_anom_seq = z_anom_current.unsqueeze(1)
+        else:
+            h_seq = self.encode_cycles(history_x)
+            z_trend_seq, z_anom_seq, _ = self.decompose(h_seq)
+
+        trend_seq, trend_hidden = self.trend_encoder(z_trend_seq)
+        trend_context = trend_hidden[-1]
+        anomaly_context = self.anomaly_encoder(z_anom_current)
+        anomaly_score = z_anom_current.abs().mean(dim=-1, keepdim=True)
+
+        gate = self.gate(torch.cat([trend_context, anomaly_context, anomaly_score], dim=-1))
+        y_trend = self.trend_head(trend_context)
+        delta_anom = self.anomaly_head(anomaly_context)
+        y_hat = y_trend + (1.0 - gate) * delta_anom
+
+        if not return_components:
+            return y_hat.squeeze(-1)
+
+        return {
+            "y_hat": y_hat.squeeze(-1),
+            "y_trend": y_trend.squeeze(-1),
+            "delta_anom": delta_anom.squeeze(-1),
+            "gate": gate.squeeze(-1),
+            "anomaly_score": anomaly_score.squeeze(-1),
+            "h_current": h_current,
+            "z_trend_current": z_trend_current,
+            "z_anom_current": z_anom_current,
+            "z_recon_current": z_recon_current,
+            "h_seq": h_seq,
+            "z_trend_seq": z_trend_seq,
+            "z_anom_seq": z_anom_seq,
+            "trend_context": trend_context,
+            "anomaly_context": anomaly_context,
+            "trend_seq": trend_seq,
+        }
+
+    def regularization_terms(self, outputs: Dict[str, Tensor]) -> Dict[str, Tensor]:
+        """Return individual decomposition regularization terms.
+
+        Pass the dictionary returned by ``forward(..., return_components=True)``.
+        """
+        h_seq = outputs["h_seq"]
+        z_trend_seq = outputs["z_trend_seq"]
+        z_anom_seq = outputs["z_anom_seq"]
+        gate = outputs["gate"].unsqueeze(-1)
+
+        reconstruct = F.mse_loss(z_trend_seq + z_anom_seq, h_seq)
+        sparse = z_anom_seq.abs().mean()
+        cosine = F.cosine_similarity(z_trend_seq, z_anom_seq, dim=-1, eps=1e-8)
+        orthogonal = cosine.abs().mean()
+
+        if z_trend_seq.size(1) > 2:
+            smooth = torch.mean(
+                (z_trend_seq[:, 2:] - 2.0 * z_trend_seq[:, 1:-1] + z_trend_seq[:, :-2]) ** 2
+            )
+        elif z_trend_seq.size(1) > 1:
+            smooth = torch.mean((z_trend_seq[:, 1:] - z_trend_seq[:, :-1]) ** 2)
+        else:
+            smooth = torch.zeros((), device=z_trend_seq.device, dtype=z_trend_seq.dtype)
+
+        current_score = z_anom_seq[:, -1].abs().mean(dim=-1, keepdim=True)
+        gate_target = torch.exp(-self.gate_gamma * current_score).detach()
+        gate_loss = F.mse_loss(gate, gate_target)
+
+        return {
+            "smooth": smooth,
+            "sparse": sparse,
+            "reconstruct": reconstruct,
+            "orthogonal": orthogonal,
+            "gate": gate_loss,
+        }
+
+    def regularization_loss(
+            self,
+            outputs: Dict[str, Tensor],
+            weights: Optional[TrendAnomalyLossWeights] = None,
+    ) -> Tensor:
+        """Weighted sum of optional regularization terms."""
+        if weights is None:
+            weights = TrendAnomalyLossWeights()
+        terms = self.regularization_terms(outputs)
+        return (
+            weights.smooth * terms["smooth"]
+            + weights.sparse * terms["sparse"]
+            + weights.reconstruct * terms["reconstruct"]
+            + weights.orthogonal * terms["orthogonal"]
+            + weights.gate * terms["gate"]
+        )
+
+    def prediction_loss(
+            self,
+            outputs: Dict[str, Tensor],
+            target: Tensor,
+            weights: Optional[TrendAnomalyLossWeights] = None,
+            criterion: Optional[nn.Module] = None,
+    ) -> Tuple[Tensor, Dict[str, Tensor]]:
+        """Convenience loss for external training loops.
+
+        Returns:
+            ``(total_loss, log_dict)`` where ``total_loss`` is supervised SOH
+            loss plus weighted regularization, and ``log_dict`` contains detached
+            scalar terms for logging.
+        """
+        if criterion is None:
+            criterion = nn.MSELoss()
+        y_hat = outputs["y_hat"]
+        target = target.reshape_as(y_hat)
+        supervised = criterion(y_hat, target)
+        reg_terms = self.regularization_terms(outputs)
+        reg_loss = self.regularization_loss(outputs, weights=weights)
+        total = supervised + reg_loss
+        log_dict = {
+            "supervised": supervised.detach(),
+            "regularization": reg_loss.detach(),
+            "total": total.detach(),
+            **{name: value.detach() for name, value in reg_terms.items()},
+        }
+        return total, log_dict
