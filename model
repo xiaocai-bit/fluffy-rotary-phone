@@ -100,11 +100,15 @@ class TrendAnomalySOHModel(nn.Module):
             trend_layers: int = 1,
             dropout: float = 0.1,
             gate_gamma: float = 1.0,
+            min_history_steps: int = 2,
     ):
         super().__init__()
+        if min_history_steps < 1:
+            raise ValueError("min_history_steps must be at least 1.")
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.gate_gamma = gate_gamma
+        self.min_history_steps = min_history_steps
 
         self.encoder = CycleFeatureEncoder(
             input_dim=input_dim,
@@ -130,36 +134,7 @@ class TrendAnomalySOHModel(nn.Module):
 
         self.trend_encoder = nn.GRU(
             input_size=hidden_dim,
-            hidden_size=hidden_dim,
-            num_layers=trend_layers,
-            dropout=dropout if trend_layers > 1 else 0.0,
-            batch_first=True,
-        )
-        self.anomaly_encoder = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-        )
-
-        self.trend_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim // 2, 1),
-        )
-        self.anomaly_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim // 2, 1),
-        )
-        self.gate = nn.Sequential(
-            nn.LayerNorm(hidden_dim * 2 + 1),
-            nn.Linear(hidden_dim * 2 + 1, hidden_dim),
-            nn.GELU(),
+@@ -163,83 +167,154 @@ class TrendAnomalySOHModel(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, 1),
             nn.Sigmoid(),
@@ -185,6 +160,76 @@ class TrendAnomalySOHModel(nn.Module):
         encoded = self.encoder(x.reshape(batch * steps, dim))
         return encoded.reshape(batch, steps, self.hidden_dim)
 
+    def _validate_feature_dim(self, x: Tensor, name: str) -> None:
+        if x.size(-1) != self.input_dim:
+            raise ValueError(
+                f"{name} must use input_dim={self.input_dim} as its last dimension, "
+                f"got shape {tuple(x.shape)}."
+            )
+
+    def _prepare_current_and_history(
+            self,
+            current_x: Tensor,
+            history_x: Optional[Tensor],
+    ) -> Tuple[Tensor, Tensor]:
+        """Normalize accepted inputs to ``current_x=[B, D]`` and ``history_x=[B, K, D]``.
+
+        A 3D ``current_x`` is interpreted as an already-built historical window
+        ``[B, K, D]`` where ``K`` is the number of historical cycles and ``D``
+        must equal ``input_dim``.  For example, ``[B, 4, 128]`` is valid when
+        it means four historical cycles with 128 features per cycle and the
+        model was constructed with ``input_dim=128``.  In that case the final
+        step is used as the current cycle and the full sequence is sent to the
+        GRU.  A 2D ``current_x`` must be paired with a 3D ``history_x`` so the
+        trend branch sees real cycle history instead of a length-1
+        pseudo-sequence.
+        """
+        if current_x.dim() == 3:
+            if history_x is not None:
+                raise ValueError(
+                    "Pass either current_x=[B, K, D] or "
+                    "current_x=[B, D] with history_x=[B, K, D], not both."
+                )
+            history_x = current_x
+            current_x = history_x[:, -1, :]
+        elif current_x.dim() != 2:
+            raise ValueError(
+                "current_x must have shape [B, D] or [B, K, D]; "
+                f"got shape {tuple(current_x.shape)}."
+            )
+
+        self._validate_feature_dim(current_x, "current_x")
+
+        if history_x is None:
+            raise ValueError(
+                "history_x is required for TrendAnomalySOHModel because the GRU "
+                "trend branch needs a real cycle history. Provide history_x with "
+                "shape [B, K, input_dim], or pass the full window as "
+                "current_x=[B, K, input_dim]. If you intentionally want a "
+                "single-cycle baseline, set min_history_steps=1 and pass "
+                "history_x=current_x.unsqueeze(1)."
+            )
+
+        if history_x.dim() != 3:
+            raise ValueError(
+                "history_x must have shape [B, K, D]; "
+                f"got shape {tuple(history_x.shape)}."
+            )
+        self._validate_feature_dim(history_x, "history_x")
+
+        if history_x.size(0) != current_x.size(0):
+            raise ValueError(
+                "current_x and history_x must have the same batch size, got "
+                f"{current_x.size(0)} and {history_x.size(0)}."
+            )
+        if history_x.size(1) < self.min_history_steps:
+            raise ValueError(
+                f"history_x must contain at least {self.min_history_steps} cycle(s) "
+                f"on the history dimension, got {history_x.size(1)}."
+            )
+
+        return current_x, history_x
+
     def decompose(self, h: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         """Split encoded features into trend and anomaly representations."""
         z_trend = self.trend_projector(h)
@@ -201,23 +246,24 @@ class TrendAnomalySOHModel(nn.Module):
         """Predict SOH for the current cycle.
 
         Args:
-            current_x: Current-cycle features with shape ``[B, input_dim]``.
-            history_x: Optional recent-cycle features with shape
-                ``[B, K, input_dim]``.  Include the current cycle as the final
-                history item when possible.
+            current_x: Current-cycle features with shape ``[B, input_dim]``, or
+                a complete historical window with shape ``[B, K, input_dim]``.
+                When a window is provided here, the last cycle is treated as the
+                current cycle.
+            history_x: Recent-cycle features with shape ``[B, K, input_dim]``
+                when ``current_x`` is 2D.  Include the current cycle as the final
+                history item when possible.  The history length must be at least
+                ``min_history_steps``.
             return_components: If true, return a dictionary with prediction,
                 gate, latent components, and sequences for regularization.
         """
+        current_x, history_x = self._prepare_current_and_history(current_x, history_x)
+
         h_current = self.encode_cycles(current_x)
         z_trend_current, z_anom_current, z_recon_current = self.decompose(h_current)
 
-        if history_x is None:
-            h_seq = h_current.unsqueeze(1)
-            z_trend_seq = z_trend_current.unsqueeze(1)
-            z_anom_seq = z_anom_current.unsqueeze(1)
-        else:
-            h_seq = self.encode_cycles(history_x)
-            z_trend_seq, z_anom_seq, _ = self.decompose(h_seq)
+        h_seq = self.encode_cycles(history_x)
+        z_trend_seq, z_anom_seq, _ = self.decompose(h_seq)
 
         trend_seq, trend_hidden = self.trend_encoder(z_trend_seq)
         trend_context = trend_hidden[-1]
@@ -243,6 +289,7 @@ class TrendAnomalySOHModel(nn.Module):
             "z_anom_current": z_anom_current,
             "z_recon_current": z_recon_current,
             "h_seq": h_seq,
+
             "z_trend_seq": z_trend_seq,
             "z_anom_seq": z_anom_seq,
             "trend_context": trend_context,
